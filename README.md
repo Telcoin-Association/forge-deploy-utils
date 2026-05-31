@@ -34,138 +34,276 @@ solidity-http/=lib/forge-deploy-utils/lib/safe-utils/lib/solidity-http/src/
 solidity-stringutils/=lib/forge-deploy-utils/lib/safe-utils/lib/solidity-stringutils/src/
 ```
 
-Enable FFI in `foundry.toml` (required for hardware wallet signing):
+Enable FFI and filesystem permissions in `foundry.toml`:
 
 ```toml
 ffi = true
-```
-
-## Contracts
-
-### `DeployBase`
-
-Core deployment contract. Inherits `SafeScriptBase` from safe-utils and adds CreateX helpers.
-
-```solidity
-import {DeployBase} from "forge-deploy-utils/DeployBase.sol";
-
-contract MyDeploy is DeployBase {
-    function setUp() public {
-        _initializeSafe();
-    }
-
-    function run() public {
-        bytes32 salt = keccak256("MY_CONTRACT_SALT_V0");
-        bytes memory initCode = type(MyContract).creationCode;
-
-        // Deploys via CREATE3. Skips if already deployed.
-        (address addr, bool isNew) = _deployCreate3(salt, initCode, "MyContract");
-    }
-}
-```
-
-**Key functions:**
-
-| Function | Description |
-|----------|-------------|
-| `_deployCreate3(salt, initCode, label)` | Deploy via CREATE3. Returns `(address, bool)`. Idempotent. |
-| `_deployCreate2(salt, initCode, initCodeHash, label)` | Deploy via CREATE2. Returns `address`. Idempotent. |
-| `_computeCreate3Address(guardedSalt)` | Pre-compute a CREATE3 address. |
-| `_computeCreate2Address(guardedSalt, initCodeHash)` | Pre-compute a CREATE2 address. |
-| `_computeProxyAdminAddress(proxy)` | Derive the OZ ProxyAdmin address from a TUP proxy. |
-| `_saveDeploymentAddress(alias, name, addr)` | Save an address to `deployments/{alias}.json`. |
-| `_loadDeploymentAddress(alias, name)` | Load an address from `deployments/{alias}.json`. |
-
-All deployment functions guard the salt with the Safe address, verify the guard, check if code already exists at the expected address, and propose the transaction to the Safe with post-deployment verification.
-
-### `MultiChainDeployer`
-
-Extends `DeployBase` with multi-chain fork iteration and nonce re-sync.
-
-```solidity
-import {MultiChainDeployer} from "forge-deploy-utils/MultiChainDeployer.sol";
-
-contract MyMultiChainDeploy is MultiChainDeployer {
-    function setUp() public {
-        _initializeSafe();
-
-        allChains.push(ChainConfig("polygon", vm.envString("POLYGON_RPC"), 137));
-        allChains.push(ChainConfig("base", vm.envString("BASE_RPC"), 8453));
-    }
-
-    function run() public {
-        _runMultiChain(); // iterates all chains
-    }
-
-    function _deployOnChain(ChainConfig memory chain) internal override {
-        // Deploy logic per chain (pass 1)
-        (address addr,) = _deployCreate3(salt, initCode, "MyContract");
-        _saveDeploymentAddress(chain.name, "MyContract", addr);
-    }
-
-    function _configureOnChain(
-        ChainConfig memory chain,
-        uint256 chainIndex,
-        uint256 totalChains
-    ) internal override {
-        // Cross-chain config (pass 2) — e.g. setting bridge peers
-    }
-}
-```
-
-**Two-pass pattern:**
-1. **Pass 1** (`_deployOnChain`): Deploys contracts on each chain. Fork-switches and re-syncs the Safe nonce automatically.
-2. **Pass 2** (`_configureOnChain`): Configures cross-chain references after all deployments are complete.
-
-**Single-chain mode:** Set the `CHAIN` env var to run on just one chain:
-
-```bash
-CHAIN=polygon forge script script/Deploy.s.sol
-```
-
-#### Deployment State Tracking
-
-`DeployBase` includes JSON-based persistence for deployment addresses, keyed by chain name. Reads and writes to `deployments/{chainAlias}.json`.
-
-```solidity
-// Save after deploying
-_saveDeploymentAddress("polygon", "StakingProxy", proxyAddr);
-
-// Load in a later script
-address proxy = _loadDeploymentAddress("polygon", "StakingProxy");
-```
-
-Add filesystem permissions in `foundry.toml`:
-
-```toml
 fs_permissions = [
     { access = "read-write", path = "./deployments" }
 ]
 ```
 
-### `VerificationBase`
+Set up your `.env` (gitignored):
 
-Post-deployment verification helpers. Inherit this in dedicated verification scripts that run after Safe transactions are executed.
+```bash
+DEPLOYER_SAFE_ADDRESS=0xYourSafeAddress
+SIGNER_ADDRESS=0xYourSignerAddress
+HARDWARE_WALLET=trezor        # or ledger (default)
+DERIVATION_PATH=m/44'/60'/0'/0/0
+```
+
+## Usage Guide
+
+`DeployBase` is the primary entrypoint. It gives you everything you need for most deployment scripts: Safe transaction proposals, deterministic CREATE2/CREATE3 via CreateX, idempotency, and deployment state persistence — all in one base contract.
+
+### Getting Started
+
+Inherit `DeployBase`, initialize the Safe in `setUp()`, and deploy in `run()`:
 
 ```solidity
-import {VerificationBase} from "forge-deploy-utils/VerificationBase.sol";
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.30;
 
-contract VerifyMyDeploy is VerificationBase {
-    function run() public view {
-        address proxy = vm.envAddress("MY_PROXY");
-        address impl = vm.envAddress("MY_IMPL");
-        address safe = vm.envAddress("SAFE");
+import {DeployBase} from "forge-deploy-utils/DeployBase.sol";
+import {MyToken} from "../src/MyToken.sol";
 
-        _requireCode(proxy, "MyProxy");
-        _requireCode(impl, "MyImpl");
-        _requireImplementation(proxy, impl, "MyProxy");
-        _requireOwner(proxyAdmin, safe, "ProxyAdmin");
-        _requireRole(proxy, DEFAULT_ADMIN_ROLE, safe, "MyProxy admin");
+contract DeployMyToken is DeployBase {
+    function setUp() public {
+        _initializeSafe();  // reads DEPLOYER_SAFE_ADDRESS + SIGNER_ADDRESS from env
+    }
+
+    function run() public {
+        bytes32 salt = keccak256("MY_TOKEN_SALT_V0");
+        bytes memory initCode = abi.encodePacked(
+            type(MyToken).creationCode,
+            abi.encode(deployerSafeAddress)  // constructor args
+        );
+
+        // Deploys via CREATE3. If the contract already exists at the
+        // deterministic address, it logs "[safe] already deployed" and skips.
+        (address token, bool isNew) = _deployCreate3(salt, initCode, "MyToken");
+
+        if (isNew) {
+            // Grant roles, configure state, etc.
+            _proposeTransaction(
+                token,
+                abi.encodeCall(MyToken.grantRole, (MINTER_ROLE, minter)),
+                "Grant MINTER_ROLE"
+            );
+        }
+
+        // Persist the address for downstream scripts
+        _saveDeploymentAddress("polygon", "MyToken", token);
     }
 }
 ```
 
-**Key functions:**
+### Deploying a Proxy + Implementation
+
+Use CREATE2 for implementations (address depends on bytecode — new bytecode = new address) and CREATE3 for proxies (address depends only on salt — stable across upgrades):
+
+```solidity
+import {DeployBase} from "forge-deploy-utils/DeployBase.sol";
+import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {MyModule} from "../src/MyModule.sol";
+
+contract DeployMyModule is DeployBase {
+    function setUp() public {
+        _initializeSafe();
+    }
+
+    function run() public {
+        // 1. Deploy implementation via CREATE2
+        bytes32 implSalt = keccak256("MY_MODULE_IMPL_SALT_V0");
+        bytes memory implInitCode = abi.encodePacked(
+            type(MyModule).creationCode,
+            abi.encode(telAddress, slashDestination)
+        );
+
+        address impl = _deployCreate2(
+            implSalt,
+            implInitCode,
+            keccak256(implInitCode),
+            "MyModule Implementation"
+        );
+
+        // 2. Deploy proxy via CREATE3
+        bytes32 proxySalt = keccak256("MY_MODULE_PROXY_SALT_V0");
+        bytes memory initData = abi.encodeCall(MyModule.initialize, (admin));
+        bytes memory proxyInitCode = abi.encodePacked(
+            type(ERC1967Proxy).creationCode,
+            abi.encode(impl, initData)
+        );
+
+        (address proxy,) = _deployCreate3(proxySalt, proxyInitCode, "MyModule Proxy");
+
+        // 3. Persist addresses
+        _saveDeploymentAddress("polygon", "MyModuleImpl", impl);
+        _saveDeploymentAddress("polygon", "MyModuleProxy", proxy);
+    }
+}
+```
+
+### Chaining Scripts with State Tracking
+
+Deployment addresses persist to `deployments/{chainAlias}.json`. Later scripts load them:
+
+```solidity
+contract ConfigureMyModule is DeployBase {
+    function setUp() public {
+        _initializeSafe();
+    }
+
+    function run() public {
+        // Load addresses saved by the deploy script
+        address proxy = _loadDeploymentAddress("polygon", "MyModuleProxy");
+        address token = _loadDeploymentAddress("polygon", "MyToken");
+
+        require(proxy != address(0), "MyModuleProxy not deployed");
+
+        // Configure using Safe transactions
+        _proposeTransaction(
+            proxy,
+            abi.encodeCall(MyModule.setToken, (token)),
+            "Set token on MyModule"
+        );
+    }
+}
+```
+
+### Batching Multiple Calls
+
+Use `_proposeTransactions()` to batch multiple calls into a single Safe transaction (atomic, all-or-nothing):
+
+```solidity
+address[] memory targets = new address[](3);
+bytes[] memory datas = new bytes[](3);
+
+targets[0] = token;
+datas[0] = abi.encodeCall(IERC20.approve, (spender, amount));
+
+targets[1] = module;
+datas[1] = abi.encodeCall(MyModule.grantRole, (ADMIN_ROLE, admin));
+
+targets[2] = module;
+datas[2] = abi.encodeCall(MyModule.configure, (param1, param2));
+
+_proposeTransactions(targets, datas, "Approve + Grant + Configure");
+```
+
+### Multi-Chain Deployment
+
+For deploying across multiple chains, you can write your own fork loop using `DeployBase` directly:
+
+```solidity
+contract DeployMultiChain is DeployBase {
+    struct Chain {
+        string name;
+        string rpcUrl;
+        uint256 chainId;
+    }
+
+    Chain[] internal chains;
+
+    function setUp() public {
+        _initializeSafe();
+        chains.push(Chain("polygon", vm.envString("POLYGON_RPC"), 137));
+        chains.push(Chain("base", vm.envString("BASE_RPC"), 8453));
+    }
+
+    function run() public {
+        for (uint256 i; i < chains.length; ++i) {
+            vm.createSelectFork(chains[i].rpcUrl);
+            currentNonce = safe.getNonce();  // re-sync after fork switch
+
+            (address token,) = _deployCreate3(salt, initCode, "MyToken");
+            _saveDeploymentAddress(chains[i].name, "MyToken", token);
+        }
+    }
+}
+```
+
+Alternatively, `MultiChainDeployer` provides a structured two-pass abstraction if your project needs it — see the [MultiChainDeployer](#multichaindeployer) section below.
+
+### Running Scripts
+
+```bash
+# Simulation (dry-run on fork — no wallet needed, instant feedback)
+forge script script/Deploy.s.sol --rpc-url $RPC_URL --ffi
+
+# Broadcast (signs with HW wallet, proposes to Safe Transaction Service)
+forge script script/Deploy.s.sol --rpc-url $RPC_URL --broadcast --ffi
+
+# Verification (read-only, run after Safe owners execute the tx)
+forge script script/Verify.s.sol --rpc-url $RPC_URL
+```
+
+### CREATE2 vs CREATE3: When to Use Which
+
+| | CREATE2 | CREATE3 |
+|---|---------|---------|
+| **Address depends on** | salt + initcode (bytecode + constructor args) | salt only |
+| **Use for** | Implementations — new bytecode naturally produces a new address | Proxies — address stays stable even when the impl address in the constructor changes |
+| **Upgrade behavior** | Deploy new impl with same salt, get new address (clean) | Same salt = same address regardless of constructor args |
+
+---
+
+## Contract Reference
+
+### `DeployBase`
+
+The primary entrypoint. Inherits [SafeScriptBase](https://github.com/Recon-Fuzz/safe-utils) and adds CreateX deployment helpers with idempotency and JSON-based state tracking.
+
+**Deployment:**
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `_deployCreate3(salt, initCode, label)` | `(address, bool)` | Deploy via CREATE3. Skips if already deployed. |
+| `_deployCreate2(salt, initCode, initCodeHash, label)` | `address` | Deploy via CREATE2. Skips if already deployed. |
+
+**Address computation:**
+
+| Function | Description |
+|----------|-------------|
+| `_computeCreate3Address(guardedSalt)` | Pre-compute a CREATE3 address before deploying. |
+| `_computeCreate2Address(guardedSalt, initCodeHash)` | Pre-compute a CREATE2 address before deploying. |
+| `_computeProxyAdminAddress(proxy)` | Derive the OZ v5 ProxyAdmin address from a TransparentUpgradeableProxy. |
+
+**State tracking:**
+
+| Function | Description |
+|----------|-------------|
+| `_saveDeploymentAddress(alias, name, addr)` | Save an address to `deployments/{alias}.json`. |
+| `_loadDeploymentAddress(alias, name)` | Load an address from `deployments/{alias}.json`. Returns `address(0)` if not found. |
+
+**Inherited from SafeScriptBase:**
+
+| Function | Description |
+|----------|-------------|
+| `_initializeSafe()` | Initialize for single-signer Safe. Call in `setUp()`. |
+| `_initializeSafeMultiSig()` | Initialize for multi-sig Safe. Call in `setUp()`. |
+| `_proposeTransaction(to, data, description)` | Propose a single call to the Safe. |
+| `_proposeTransactions(targets[], datas[], description)` | Batch multiple calls into one Safe tx (via MultiSend). |
+| `_proposeTransactionWithVerification(to, data, expectedAddr, description)` | Propose + verify code was deployed at expected address. |
+
+**Constants:**
+
+| Name | Value | Description |
+|------|-------|-------------|
+| `CREATEX` | `0xba5Ed099633D3B313e4D5F7bdc1305d3c28ba5Ed` | CreateX factory (same on all EVM chains) |
+| `PROXY_IMPLEMENTATION_SLOT` | EIP-1967 | Implementation storage slot |
+| `PROXY_ADMIN_SLOT` | EIP-1967 | Admin storage slot |
+| `PROXY_BEACON_SLOT` | EIP-1967 | Beacon storage slot |
+
+### `MultiChainDeployer`
+
+Extends `DeployBase` with a structured two-pass fork loop. Useful when you need to deploy on multiple chains and then configure cross-chain references (e.g., LayerZero peers).
+
+Override `_deployOnChain()` (pass 1) and optionally `_configureOnChain()` (pass 2), then call `_runMultiChain()` from `run()`. Supports single-chain filtering via the `CHAIN` env var.
+
+### `VerificationBase`
+
+Post-deployment verification helpers. Inherit this in dedicated verification scripts that run after Safe transactions are executed.
 
 | Function | Description |
 |----------|-------------|
@@ -181,21 +319,16 @@ contract VerifyMyDeploy is VerificationBase {
 
 Library for constructing guarded salts compatible with CreateX's `_guard()` mechanism.
 
-```solidity
-import {SaltMath} from "forge-deploy-utils/libraries/SaltMath.sol";
-
-bytes32 raw = keccak256("MY_SALT_V0");
-bytes32 guarded = SaltMath.guardSalt(safeAddress, raw);
-address guard = SaltMath.extractGuard(guarded);
-
-// For address pre-computation
-bytes32 createXSalt = SaltMath.getCreateXGuardedSalt(guarded, safeAddress);
-```
-
 **Guarded salt format:** `[20 bytes: Safe address][1 byte: 0x00][11 bytes: salt suffix]`
 
 - The Safe address ensures only the Safe can deploy with this salt
 - Byte 21 = `0x00` enables cross-chain replayability (same address on every chain)
+
+| Function | Description |
+|----------|-------------|
+| `guardSalt(guard, originalSalt)` | Prepend the Safe address to a raw salt. |
+| `extractGuard(guardedSalt)` | Extract the guard address from a guarded salt. |
+| `getCreateXGuardedSalt(salt, sender)` | Replicate CreateX's internal salt transformation for address pre-computation. |
 
 ### `ICreateX`
 
@@ -209,20 +342,7 @@ Interface for the [CreateX](https://github.com/pcaversaccio/createx) determinist
 | `SIGNER_ADDRESS` | Yes | An owner on the Safe (your address) |
 | `HARDWARE_WALLET` | No | `trezor` or `ledger` (default: `ledger`) |
 | `DERIVATION_PATH` | No | BIP44 path (default: `m/44'/60'/0'/0/0`) |
-| `CHAIN` | No | Run on a single chain only (e.g., `polygon`) |
-
-## Running Scripts
-
-```bash
-# Simulation (dry-run on fork, no wallet needed)
-forge script script/Deploy.s.sol --rpc-url $RPC_URL
-
-# Broadcast (signs with HW wallet, proposes to Safe Transaction Service)
-forge script script/Deploy.s.sol --rpc-url $RPC_URL --broadcast --ffi
-
-# Verification (read-only, run after Safe execution)
-forge script script/Verify.s.sol --rpc-url $RPC_URL
-```
+| `CHAIN` | No | Run on a single chain only (e.g., `polygon`) — used by `MultiChainDeployer` |
 
 ## Dependencies
 
